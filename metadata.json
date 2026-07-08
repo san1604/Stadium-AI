@@ -1,0 +1,6 @@
+{
+  "name": "Smart Stadium AI",
+  "description": "GenAI-powered Stadium Operations & FIFA World Cup 2026 Assistant with Digital Twin, Crowd Analytics, route planner, incident reporting, and emergency controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

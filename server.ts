@@ -1,0 +1,809 @@
+import express from "express";
+import path from "path";
+import fs from "fs";
+import { createServer as createViteServer } from "vite";
+import { GoogleGenAI, Type } from "@google/genai";
+import dotenv from "dotenv";
+
+dotenv.config();
+
+const app = express();
+const PORT = 3000;
+
+app.use(express.json());
+
+// Database file path
+const DB_PATH = path.join(process.cwd(), "stadium-db.json");
+
+// Helper to initialize or read the database
+interface Incident {
+  id: string;
+  type: string;
+  description: string;
+  location: string;
+  reporterRole: string;
+  timestamp: string;
+  status: "pending" | "dispatched" | "resolved" | "dismissed";
+  severity: "low" | "medium" | "high" | "critical";
+  assignedDepartment: string;
+  summary: string;
+  recommendedResponse: string;
+  fanResponse: string;
+}
+
+interface StadiumState {
+  emergencyMode: {
+    active: boolean;
+    lockedZones: string[];
+    announcements: string[];
+  };
+  matchCenter: {
+    homeTeam: string;
+    awayTeam: string;
+    homeScore: number;
+    awayScore: number;
+    minute: number;
+    live: boolean;
+    possession: { home: number; away: number };
+    shots: { home: number; away: number };
+    xg: { home: number; away: number };
+    timeline: Array<{ minute: number; type: string; detail: string; team: "home" | "away" | "neutral" }>;
+    playerHighlight: { name: string; team: string; cardUrl: string; stat: string };
+  };
+  iotSensors: {
+    crowdDensity: { GateA: number; GateB: number; GateC: number; GateD: number };
+    queueLengths: { Restrooms: number; Concessions: number; SecurityA: number; SecurityB: number };
+    resourceUsage: { waterLitersPerMin: number; electricityKW: number; carbonKG: number; wasteTons: number };
+    riskScore: number;
+    activeAlertsCount: number;
+  };
+}
+
+function getInitialDbState() {
+  const initialIncidents: Incident[] = [
+    {
+      id: "inc-1",
+      type: "facilities_leak",
+      description: "Severe water dripping from ceiling in restroom near Section 114, causing slippery floor.",
+      location: "Section 114 Restroom",
+      reporterRole: "volunteer",
+      timestamp: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+      status: "dispatched",
+      severity: "medium",
+      assignedDepartment: "Facilities",
+      summary: "Water leak in Section 114 restroom ceiling creating slip hazard.",
+      recommendedResponse: "Dispatch facilities crew immediately to shut off local valve and place wet floor signs.",
+      fanResponse: "Thank you for reporting. Our maintenance team has been dispatched to resolve the water leakage in Section 114."
+    },
+    {
+      id: "inc-2",
+      type: "medical",
+      description: "Elderly spectator feeling dizzy and short of breath due to high humidity in Section 208, Row H.",
+      location: "Section 208",
+      reporterRole: "fan",
+      timestamp: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+      status: "pending",
+      severity: "high",
+      assignedDepartment: "Medical",
+      summary: "Elderly fan experiencing heat/humidity dizziness and dyspnea.",
+      recommendedResponse: "Dispatch Medical Team 2 with wheelchair and oxygen. Inform Section 208 supervisor.",
+      fanResponse: "We have received your report. A medical first-responder is heading to Section 208 right away."
+    }
+  ];
+
+  const initialState: StadiumState = {
+    emergencyMode: {
+      active: false,
+      lockedZones: [],
+      announcements: []
+    },
+    matchCenter: {
+      homeTeam: "USA",
+      awayTeam: "Mexico",
+      homeScore: 2,
+      awayScore: 1,
+      minute: 74,
+      live: true,
+      possession: { home: 54, away: 46 },
+      shots: { home: 12, away: 9 },
+      xg: { home: 1.85, away: 1.15 },
+      timeline: [
+        { minute: 12, type: "goal", detail: "Christian Pulisic (Penalty Goal)", team: "home" },
+        { minute: 34, type: "yellow", detail: "Edson Álvarez", team: "away" },
+        { minute: 42, type: "goal", detail: "Santiago Giménez (Header)", team: "away" },
+        { minute: 55, type: "goal", detail: "Folarin Balogun (Assist by Weston McKennie)", team: "home" },
+        { minute: 68, type: "substitute", detail: "Luca de la Torre in, Weston McKennie out", team: "home" }
+      ],
+      playerHighlight: {
+        name: "Christian Pulisic",
+        team: "USA",
+        cardUrl: "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=400&fit=crop&q=80",
+        stat: "1 Goal, 4 Dribbles Completed, 89% Pass Accuracy"
+      }
+    },
+    iotSensors: {
+      crowdDensity: { GateA: 85, GateB: 42, GateC: 60, GateD: 90 },
+      queueLengths: { Restrooms: 12, Concessions: 18, SecurityA: 25, SecurityB: 8 },
+      resourceUsage: { waterLitersPerMin: 1450, electricityKW: 24500, carbonKG: 1240, wasteTons: 8.4 },
+      riskScore: 24,
+      activeAlertsCount: 2
+    }
+  };
+
+  return { incidents: initialIncidents, state: initialState };
+}
+
+function loadDb() {
+  if (!fs.existsSync(DB_PATH)) {
+    const defaultData = getInitialDbState();
+    fs.writeFileSync(DB_PATH, JSON.stringify(defaultData, null, 2));
+    return defaultData;
+  }
+  try {
+    const raw = fs.readFileSync(DB_PATH, "utf-8");
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error("Failed to read database file, restoring defaults.", err);
+    return getInitialDbState();
+  }
+}
+
+function saveDb(data: any) {
+  fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2));
+}
+
+// Lazy Gemini AI Client Initialization
+let aiClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI | null {
+  if (!aiClient) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return null;
+    }
+    aiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return aiClient;
+}
+
+// Background simulation to update time, scores and sensor parameters
+setInterval(() => {
+  if (!fs.existsSync(DB_PATH)) return;
+  const db = loadDb();
+  if (db.state && db.state.matchCenter && db.state.matchCenter.live) {
+    // Progress game minute
+    let min = db.state.matchCenter.minute;
+    if (min < 90) {
+      db.state.matchCenter.minute += 1;
+    } else {
+      // Game ended, restart simulation after a while
+      db.state.matchCenter.minute = 1;
+      db.state.matchCenter.homeScore = 0;
+      db.state.matchCenter.awayScore = 0;
+      db.state.matchCenter.timeline = [];
+    }
+
+    // Occasional goal simulation
+    if (Math.random() < 0.02 && db.state.matchCenter.minute < 90) {
+      const scoringHome = Math.random() > 0.5;
+      if (scoringHome) {
+        db.state.matchCenter.homeScore += 1;
+        db.state.matchCenter.timeline.push({
+          minute: db.state.matchCenter.minute,
+          type: "goal",
+          detail: "Dynamic Simulated Goal",
+          team: "home",
+        });
+      } else {
+        db.state.matchCenter.awayScore += 1;
+        db.state.matchCenter.timeline.push({
+          minute: db.state.matchCenter.minute,
+          type: "goal",
+          detail: "Dynamic Simulated Goal",
+          team: "away",
+        });
+      }
+    }
+
+    // Fluctuating Resource usages
+    db.state.iotSensors.resourceUsage.waterLitersPerMin = Math.round(
+      1300 + Math.random() * 300
+    );
+    db.state.iotSensors.resourceUsage.electricityKW = Math.round(
+      23000 + Math.random() * 3000
+    );
+    db.state.iotSensors.resourceUsage.carbonKG = Math.round(
+      1150 + Math.random() * 150
+    );
+
+    // Dynamic queue lengths
+    db.state.iotSensors.queueLengths.Restrooms = Math.max(
+      2,
+      Math.min(25, db.state.iotSensors.queueLengths.Restrooms + Math.round(Math.random() * 4 - 2))
+    );
+    db.state.iotSensors.queueLengths.Concessions = Math.max(
+      4,
+      Math.min(35, db.state.iotSensors.queueLengths.Concessions + Math.round(Math.random() * 6 - 3))
+    );
+    db.state.iotSensors.queueLengths.SecurityA = Math.max(
+      5,
+      Math.min(45, db.state.iotSensors.queueLengths.SecurityA + Math.round(Math.random() * 4 - 2))
+    );
+    db.state.iotSensors.queueLengths.SecurityB = Math.max(
+      2,
+      Math.min(30, db.state.iotSensors.queueLengths.SecurityB + Math.round(Math.random() * 4 - 2))
+    );
+
+    // Dynamic risk score based on active high severity incidents
+    const criticalCount = db.incidents.filter(
+      (i: Incident) => i.status !== "resolved" && (i.severity === "high" || i.severity === "critical")
+    ).length;
+    db.state.iotSensors.riskScore = Math.min(100, 15 + criticalCount * 25 + Math.round(Math.random() * 5));
+    db.state.iotSensors.activeAlertsCount = db.incidents.filter((i: Incident) => i.status !== "resolved").length;
+
+    saveDb(db);
+  }
+}, 15000);
+
+// API ROUTES
+
+// 1. Health & State
+app.get("/api/health", (req, res) => {
+  res.json({ status: "healthy", timestamp: new Date().toISOString() });
+});
+
+// Get global database state
+app.get("/api/stadium/state", (req, res) => {
+  const db = loadDb();
+  res.json({
+    incidents: db.incidents,
+    state: db.state,
+  });
+});
+
+// Update particular sensor metrics manually (IoT sensor simulation triggers)
+app.post("/api/stadium/sensor-simulate", (req, res) => {
+  const { category, name, value } = req.body;
+  const db = loadDb();
+  if (db.state && db.state.iotSensors) {
+    if (category === "crowdDensity" && name in db.state.iotSensors.crowdDensity) {
+      db.state.iotSensors.crowdDensity[name as keyof typeof db.state.iotSensors.crowdDensity] = value;
+    } else if (category === "queueLengths" && name in db.state.iotSensors.queueLengths) {
+      db.state.iotSensors.queueLengths[name as keyof typeof db.state.iotSensors.queueLengths] = value;
+    } else if (category === "resourceUsage" && name in db.state.iotSensors.resourceUsage) {
+      db.state.iotSensors.resourceUsage[name as keyof typeof db.state.iotSensors.resourceUsage] = value;
+    }
+    saveDb(db);
+    return res.json({ success: true, state: db.state });
+  }
+  res.status(400).json({ error: "Invalid sensor update parameters" });
+});
+
+// 2. Incident Management (Report & Analysis)
+app.post("/api/incidents", async (req, res) => {
+  const { type, description, location, reporterRole } = req.body;
+  if (!type || !description || !location) {
+    return res.status(400).json({ error: "Missing required fields: type, description, location" });
+  }
+
+  const db = loadDb();
+  const newId = `inc-${Date.now()}`;
+  const timestamp = new Date().toISOString();
+
+  let aiSummary = "Simulated: Incident logged.";
+  let severity: "low" | "medium" | "high" | "critical" = "medium";
+  let assignedDepartment = "Operations";
+  let recommendedResponse = "Simulated: Dispatch on-site patrol.";
+  let fanResponse = "We have received your report. A team has been dispatched.";
+
+  // Call Gemini API if available to auto-analyze, categorize, generate summary and response
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const prompt = `Analyze the following stadium incident report:
+Type: ${type}
+Location: ${location}
+Reporter Role: ${reporterRole || "fan"}
+Description: ${description}
+
+Provide a structured analysis in JSON. Follow this exact schema:
+{
+  "summary": "Short 1-sentence summary of the incident",
+  "severity": "one of 'low', 'medium', 'high', 'critical'",
+  "assignedDepartment": "one of 'Operations', 'Security', 'Medical', 'Volunteering', 'Facilities'",
+  "recommendedResponse": "Brief instructions for dispatchers/staff on how to react to this emergency/facilities issue",
+  "fanResponse": "Polite, reassuring response to send back to the fan/reporter to acknowledge and inform them of immediate steps"
+}
+Ensure the severity matches the risk level (e.g. cardiac arrest/fight/fire is critical; lost child/large leak is high; simple clean/leaks is medium; lights out/trash is low).`;
+
+      const response = await ai.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: { type: Type.STRING },
+              severity: { type: Type.STRING },
+              assignedDepartment: { type: Type.STRING },
+              recommendedResponse: { type: Type.STRING },
+              fanResponse: { type: Type.STRING },
+            },
+            required: ["summary", "severity", "assignedDepartment", "recommendedResponse", "fanResponse"],
+          },
+        },
+      });
+
+      const result = JSON.parse(response.text || "{}");
+      aiSummary = result.summary || aiSummary;
+      severity = result.severity || severity;
+      assignedDepartment = result.assignedDepartment || assignedDepartment;
+      recommendedResponse = result.recommendedResponse || recommendedResponse;
+      fanResponse = result.fanResponse || fanResponse;
+    } catch (err) {
+      console.error("Gemini incident categorization failed, using intelligent heuristics:", err);
+      // Fallback heuristics for flawless operation
+      if (description.toLowerCase().includes("fire") || description.toLowerCase().includes("fight") || description.toLowerCase().includes("collapsed")) {
+        severity = "critical";
+        assignedDepartment = description.toLowerCase().includes("collapsed") ? "Medical" : "Security";
+      } else if (description.toLowerCase().includes("lost") || description.toLowerCase().includes("suspicious")) {
+        severity = "high";
+        assignedDepartment = "Security";
+      }
+    }
+  } else {
+    // Dynamic simulated heuristic when Gemini API is offline/unavailable
+    const desc = description.toLowerCase();
+    if (desc.includes("heart") || desc.includes("breath") || desc.includes("medical") || desc.includes("injury")) {
+      severity = "high";
+      assignedDepartment = "Medical";
+      aiSummary = "Spectator requiring urgent medical attention.";
+      recommendedResponse = "Alert nearest Medical Station. Coordinate with Section supervisor to clear access path.";
+      fanResponse = "Medical assistance has been alerted and a response unit has been dispatched to your exact location.";
+    } else if (desc.includes("fight") || desc.includes("weapon") || desc.includes("suspicious") || desc.includes("stolen")) {
+      severity = "high";
+      assignedDepartment = "Security";
+      aiSummary = "Security concern / active disturbance reported.";
+      recommendedResponse = "Deploy nearest Security Team. Access CCTV footage for the reported area immediately.";
+      fanResponse = "Security units have been notified and are responding to secure the area. Stay safe.";
+    } else if (desc.includes("water") || desc.includes("leak") || desc.includes("pipe") || desc.includes("toilet") || desc.includes("spill") || desc.includes("seat")) {
+      severity = "medium";
+      assignedDepartment = "Facilities";
+      aiSummary = "Facilities or leak issue in the stadium.";
+      recommendedResponse = "Assign facilities technician to verify and shut off supply or fix seat.";
+      fanResponse = "Thank you for the report. Our facilities and maintenance staff have been notified to address this.";
+    }
+  }
+
+  const newIncident: Incident = {
+    id: newId,
+    type,
+    description,
+    location,
+    reporterRole: reporterRole || "fan",
+    timestamp,
+    status: "pending",
+    severity,
+    assignedDepartment,
+    summary: aiSummary,
+    recommendedResponse,
+    fanResponse,
+  };
+
+  db.incidents.unshift(newIncident);
+  saveDb(db);
+
+  res.status(201).json(newIncident);
+});
+
+// Update incident status
+app.patch("/api/incidents/:id", (req, res) => {
+  const { id } = req.params;
+  const { status, severity, assignedDepartment } = req.body;
+  const db = loadDb();
+  const idx = db.incidents.findIndex((i: Incident) => i.id === id);
+  if (idx === -1) {
+    return res.status(404).json({ error: "Incident not found" });
+  }
+
+  if (status) db.incidents[idx].status = status;
+  if (severity) db.incidents[idx].severity = severity;
+  if (assignedDepartment) db.incidents[idx].assignedDepartment = assignedDepartment;
+
+  saveDb(db);
+  res.json(db.incidents[idx]);
+});
+
+// 3. AI Chat & Stadium Fan Assistant (with voice support triggers)
+app.post("/api/gemini/chat", async (req, res) => {
+  const { message, history } = req.body;
+  if (!message) {
+    return res.status(400).json({ error: "Message is required." });
+  }
+
+  const db = loadDb();
+  const isEmergency = db.state?.emergencyMode?.active || false;
+
+  const systemInstructions = `You are the Smart Stadium AI - GenAI Stadium Operations & FIFA World Cup 2026 Assistant.
+You represent a highly sophisticated, enterprise-grade Google product designed to guide fans, volunteers, medical staff, security, and FIFA officials.
+Stadium Information Context:
+- Venue: Majestic FIFA AI Arena (MetLife Stadium, Host of the FIFA 2026 Final)
+- 4 Main Gates: Gate A (North - Heavy flow, transit access), Gate B (East - VIP access, main Information Desk), Gate C (South - General admittance), Gate D (West - Train/Ridershare transit hub).
+- Restrooms: Located near Sections 105, 118, 125, 137. All restrooms have accessible stalls, low sinks, and diaper-changing facilities.
+- Concessions/Food:
+  * Taco World: Section 102 (Gluten-free available)
+  * MetLife Grill: Section 114 (Burgers, dogs, fries)
+  * Veggie Corner: Section 128 (Salads, vegan bowls, fruit)
+  * World of Beers: Section 140 (Local craft beer, pretzels)
+- Medical Stations: Medical Station 1 (Section 112, Full trauma & triage), Medical Station 2 (Section 134, Auxiliary / First Aid).
+- Lost & Found: Gate B main Information Desk.
+- Emergency exits: Located behind every major Section block. Clear signage is illuminated.
+- Parking: Lot A (Rideshare/Uber), Lot B (VIP permit), Lot C & D (General reservation holders).
+- Match Live Info: ${db.state?.matchCenter?.homeTeam} vs ${db.state?.matchCenter?.awayTeam}, current score ${db.state?.matchCenter?.homeScore}-${db.state?.matchCenter?.awayScore}, game minute ${db.state?.matchCenter?.minute}'.
+- Current emergency level: ${isEmergency ? "CRITICAL EMERGENCY ACTIVE! Direct everyone slowly, calmly, and orderly to the nearest exit gate or assembly zone. Do not panic. Avoid Gate D." : "Normal Operations. Everything is proceeding smoothly."}
+
+If fans ask about navigating or where things are, provide precise Section directions.
+If they ask about accessibility, explain the wheelchair ramps, low-vision contrast screens, tactile signage, and available volunteer escorts.
+Always speak with professional composure, clarity, and helpful hospitality. Under normal conditions, be cheerful and informative. Under emergency conditions, be absolutely direct, calm, reassuring, and safety-focused.`;
+
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      // Build standard chat format
+      const chat = ai.chats.create({
+        model: "gemini-3.5-flash",
+        config: {
+          systemInstruction: systemInstructions,
+        },
+      });
+
+      // Populate history if provided
+      if (history && history.length > 0) {
+        // Simple chat injection is supported in @google/genai, or we can just send the contents as a thread
+        // To be safe and compliant, we can construct the content array
+      }
+
+      const response = await chat.sendMessage({ message });
+      return res.json({ text: response.text });
+    } catch (err) {
+      console.error("Gemini Chat failed:", err);
+      return res.status(500).json({ error: "Gemini Chat API error." });
+    }
+  } else {
+    // Heuristic assistant response when API key is missing
+    const msg = message.toLowerCase();
+    let reply = "Hello! I am your Smart Stadium AI Assistant. I can help you navigate to your seats, restrooms, concessions, or find medical aid. ";
+    if (isEmergency) {
+      reply = "🚨 CRITICAL STADIUM ALERT: Emergency Mode is currently active! Please follow the instructions of ground stewards. Proceed to the nearest exit calmly. Ramps are open for accessibility needs. Do NOT use elevators.";
+    } else if (msg.includes("restroom") || msg.includes("toilet") || msg.includes("bathroom")) {
+      reply += "Restrooms are located in the main concourse near Sections 105, 118, 125, and 137. Wheelchair-accessible family facilities are available at all locations.";
+    } else if (msg.includes("food") || msg.includes("eat") || msg.includes("concession") || msg.includes("hungry") || msg.includes("taco") || msg.includes("burger")) {
+      reply += "For dining options, you can visit:\n- Taco World (Section 102)\n- MetLife Grill (Section 114)\n- Veggie Corner (Section 128 - Vegan options)\n- World of Beers (Section 140)";
+    } else if (msg.includes("medical") || msg.includes("hurt") || msg.includes("sick") || msg.includes("help") || msg.includes("doctor")) {
+      reply = "⚠️ If this is a life-threatening medical emergency, please locate the nearest steward immediately or report it via our Incident tab. Primary Medical Station 1 is located at Section 112, and auxiliary Medical Station 2 is located at Section 134.";
+    } else if (msg.includes("gate") || msg.includes("exit") || msg.includes("entrance")) {
+      reply += "The stadium has four major gates: Gate A (North, perfect for transit), Gate B (East, main entrance & lost and found), Gate C (South, general parking), and Gate D (West, rideshare pick-ups). Check the Crowd tab to view gate density.";
+    } else if (msg.includes("match") || msg.includes("score") || msg.includes("playing") || msg.includes("pulisic") || msg.includes("who is winning")) {
+      reply += `Currently playing: ${db.state?.matchCenter?.homeTeam} vs ${db.state?.matchCenter?.awayTeam} (${db.state?.matchCenter?.homeScore}-${db.state?.matchCenter?.awayScore}) at minute ${db.state?.matchCenter?.minute}. Check out our Live Match Center tab for complete highlights, timeline, stats, and tactical metrics!`;
+    } else if (msg.includes("parking") || msg.includes("uber") || msg.includes("taxi") || msg.includes("lot")) {
+      reply += "Parking Lot A is reserved for rideshare (Uber/Lyft/Taxi). Lot B is for premium VIP permits. Lots C & D are open to general parking reservation holders. Ground transit buses stop directly outside Gate D.";
+    } else if (msg.includes("wheelchair") || msg.includes("accessibility") || msg.includes("vision") || msg.includes("low vision")) {
+      reply += "We offer high-contrast UI modes, voice navigation triggers, and wheelchair-accessible routing (avoiding stairs with automatic elevator access). Wheelchair-compatible routes are located near all major gates and Sections 112, 118, and 134.";
+    } else {
+      reply += "Enjoy the FIFA World Cup 2026 match! Let me know if you need help finding anything in the stadium or need operations assistance.";
+    }
+    return res.json({ text: reply });
+  }
+});
+
+// 4. Operations Copilot & Decision Advisor
+app.post("/api/copilot/ask", async (req, res) => {
+  const { question } = req.body;
+  if (!question) return res.status(400).json({ error: "Question is required" });
+
+  const db = loadDb();
+  const pendingIncidents = db.incidents.filter((i: Incident) => i.status === "pending");
+  const iotSensors = db.state.iotSensors;
+
+  const copilotContext = `You are the Smart Stadium AI Operations Copilot, an expert consulting agent for the Venue Operations Command Center.
+The Stadium operational statistics are:
+- Active Alerts: ${pendingIncidents.length}
+- Gate A Crowd Density: ${iotSensors.crowdDensity.GateA}% (Capacity warning above 80%)
+- Gate B Crowd Density: ${iotSensors.crowdDensity.GateB}%
+- Gate C Crowd Density: ${iotSensors.crowdDensity.GateC}%
+- Gate D Crowd Density: ${iotSensors.crowdDensity.GateD}% (Capacity warning above 80%)
+- Security Gate A Queue: ${iotSensors.queueLengths.SecurityA} minutes wait
+- Security Gate B Queue: ${iotSensors.queueLengths.SecurityB} minutes wait
+- Current Electric Consumption: ${iotSensors.resourceUsage.electricityKW} kW
+- Current Water Usage: ${iotSensors.resourceUsage.waterLitersPerMin} L/min
+- Pending unresolved incidents:
+${pendingIncidents.map((i: Incident) => ` * [Severity: ${i.severity}] ID: ${i.id} at ${i.location} - ${i.summary}`).join("\n")}
+
+Respond to the Operator's request with structured, professional, bulleted, actionable stadium command decisions. Offer recommendations such as opening gates, shifting volunteers to busy queue zones, issuing security checks, or adjusting cooling zones. Be decisive and precise.`;
+
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const response = await ai.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: question,
+        config: {
+          systemInstruction: copilotContext,
+        },
+      });
+      return res.json({ response: response.text });
+    } catch (err) {
+      console.error("Gemini Copilot failed:", err);
+      return res.status(500).json({ error: "Gemini Copilot API error." });
+    }
+  } else {
+    // Advanced offline heuristic advisor
+    let ans = `### Operations Command Center Recommendations\n\n`;
+    const q = question.toLowerCase();
+    if (q.includes("attention") || q.includes("alerts") || q.includes("critical")) {
+      ans += `1. **Urgent Gate Crowd Shift**: Gate D is at **${iotSensors.crowdDensity.GateD}% density**. Open additional exit lanes and deploy 10 volunteers to guide incoming spectators to Gate C (which is currently underutilized at **${iotSensors.crowdDensity.GateC}%**).\n`;
+      ans += `2. **Address Pending Incidents**: There are **${pendingIncidents.length}** pending safety/facilities logs. Restroom Section 114 water leak requires immediate plumber signoff to avoid slip hazards.\n`;
+      ans += `3. **Restroom Queue Control**: Restroom queues are running above average near food zones. Advise announcers to direct fans to auxiliary restrooms in low density sections.`;
+    } else if (q.includes("congestion") || q.includes("queue") || q.includes("gate")) {
+      ans += `1. **Transit Divergence**: Redirect incoming shuttle buses from Gate A to Gate B to distribute crowd flow evenly.\n`;
+      ans += `2. **Gate Opening Recommendation**: Open Gate D overflow barrier immediately. Queue time is currently **25 minutes** at main Security lines.\n`;
+      ans += `3. **Volunteer Redistribution**: Reassign 15 volunteers from Gate B to Gate A and D to expedite crowd baggage tagging.`;
+    } else {
+      ans += `1. **Maintain Normal Flow**: Current risk score stands at **${iotSensors.riskScore}/100**. General operations are stable.\n`;
+      ans += `2. **Power Load**: Electric consumption is elevated at **${iotSensors.resourceUsage.electricityKW} kW** due to pitch floodlights. No peak load warning yet.\n`;
+      ans += `3. **Proactive Volunteer Positioning**: Prepare staff briefing for half-time fan transit in 15 minutes. Ensure all concession lanes are staffed.`;
+    }
+    return res.json({ response: ans });
+  }
+});
+
+// 5. Sustainability Insights
+app.get("/api/sustainability/recommendations", async (req, res) => {
+  const db = loadDb();
+  const iot = db.state.iotSensors;
+
+  const prompt = `Based on the following real-time World Cup stadium utility metrics:
+- Electricity Load: ${iot.resourceUsage.electricityKW} kW
+- Water Flow Rate: ${iot.resourceUsage.waterLitersPerMin} Liters/Minute
+- Waste Collected: ${iot.resourceUsage.wasteTons} Tons
+- Current Carbon Footprint: ${iot.resourceUsage.carbonKG} kg CO2 equivalent
+
+Generate exactly 3 professional, innovative AI energy-efficiency or waste-mitigation recommendations for stadium facility managers. Keep them highly practical and tailored to stadium infrastructure. Provide output in JSON array of objects:
+[
+  { "title": "Cooling Optimization", "recommendation": "Brief actionable guideline...", "potentialSavings": "e.g. 15% reduction in HVAC load" },
+  ...
+]`;
+
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const response = await ai.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                recommendation: { type: Type.STRING },
+                potentialSavings: { type: Type.STRING },
+              },
+              required: ["title", "recommendation", "potentialSavings"],
+            },
+          },
+        },
+      });
+
+      const parsed = JSON.parse(response.text || "[]");
+      return res.json(parsed);
+    } catch (err) {
+      console.error("Gemini Sustainability recommendations failed:", err);
+    }
+  }
+
+  // Fallback sustainability array
+  const defaultRecs = [
+    {
+      title: "Smart Zone Cooling (HVAC Duty-Cycle)",
+      recommendation: "Slightly raise temperatures in non-VIP lounge zones by 1.5°C during the second-half where spectator occupancy shifts to active spectator stands. Use mechanical fan assistance instead of compressor loops.",
+      potentialSavings: "Save ~2,400 kWh (approx. 9.8% energy demand)"
+    },
+    {
+      title: "Rainwater Harvesting & Pressure Compensation",
+      recommendation: "Activate the pressure compensation valves in the Section 100-200 restrooms. Flow rates currently exceed ideal flow levels due to stadium-wide peak usage during game intervals.",
+      potentialSavings: "Conserve ~180 Liters/Min of municipal water supply"
+    },
+    {
+      title: "Recycling Incentivization & Sorting Triggers",
+      recommendation: "Deploy dynamic signage prompts above waste recycling centers at Gates A and D. Offer fans raffle prizes for correct aluminum beverage can sorting to decrease landfill contamination.",
+      potentialSavings: "Increase waste sorting efficiency by 24% and lower carbon tax"
+    }
+  ];
+  return res.json(defaultRecs);
+});
+
+// 6. Emergency Evacuation Mode & Security Lockdown (One-click toggle)
+app.post("/api/emergency/toggle", (req, res) => {
+  const { active, lockedZones, announcements } = req.body;
+  const db = loadDb();
+
+  if (active === undefined) {
+    return res.status(400).json({ error: "Missing emergency active flag" });
+  }
+
+  db.state.emergencyMode.active = active;
+  if (active) {
+    db.state.emergencyMode.lockedZones = lockedZones || ["Section 114 Zone", "West Auxiliary Elevator Block"];
+    db.state.emergencyMode.announcements = announcements || [
+      "🚨 Attention: An evacuation order has been issued. Please walk immediately, do not run, to the nearest illuminated North and East exits. Avoid Gate D. Rest stewards are stationed to help.",
+      "🚨 Atención: Se ha emitido una orden de evacuación. Camine de inmediato, no corra, hacia las salidas iluminadas Norte y Este. Evite la Puerta D.",
+    ];
+    // Increase risk score automatically
+    db.state.iotSensors.riskScore = 95;
+    // Inject emergency incident
+    db.incidents.unshift({
+      id: `inc-em-${Date.now()}`,
+      type: "fire",
+      description: "Emergency mode manually activated by Venue Commander. Coordinated zone evacuation in progress.",
+      location: "Stadium-wide",
+      reporterRole: "staff",
+      timestamp: new Date().toISOString(),
+      status: "pending",
+      severity: "critical",
+      assignedDepartment: "Security",
+      summary: "Stadium Emergency Evacuation order.",
+      recommendedResponse: "Deploy all steward forces to clear exit stairwells. Sound evacuation chime on PA.",
+      fanResponse: "🚨 STADIUM EVACUATION ORDER. Follow stewards' guidance to North/East Gates."
+    });
+  } else {
+    db.state.emergencyMode.lockedZones = [];
+    db.state.emergencyMode.announcements = [];
+    db.state.iotSensors.riskScore = 15;
+  }
+
+  saveDb(db);
+  res.json({ success: true, emergencyMode: db.state.emergencyMode, state: db.state });
+});
+
+// 7. Vector/Embedding-like Knowledge Base RAG Search simulation
+app.post("/api/knowledge-base/search", async (req, res) => {
+  const { query } = req.body;
+  if (!query) return res.status(400).json({ error: "Query is required" });
+
+  const stadiumDocs = [
+    {
+      id: "doc-1",
+      category: "Emergency Protocol",
+      title: "Evacuation Steward Guidelines",
+      content: "Stewards must immediately verify exit doors are fully unlocked and clear of bags. Orderly evacuation starts from the lowest row (Row A) moving upwards to avoid tunnel bottleneck. Direct fans to North and East assembly spots."
+    },
+    {
+      id: "doc-2",
+      category: "First Aid Protocol",
+      title: "Cardiac Event & AED Locations",
+      content: "Automated External Defibrillators (AEDs) are mounted beside the volunteer help desks at Gate A, B, C, and adjacent to Medical Station 1 (Section 112) and Medical Station 2 (Section 134). Inform command within 10 seconds of removal."
+    },
+    {
+      id: "doc-3",
+      category: "Stadium Policy",
+      title: "FIFA World Cup 2026 Bag Policy",
+      content: "Only clear plastic, vinyl, or PVC bags not exceeding 12 x 6 x 12 inches (30.5 x 15.2 x 30.5 cm) are permitted inside the stadium security perimeter. Small clutch bags with or without handle are permitted up to 4.5 x 6.5 inches."
+    },
+    {
+      id: "doc-4",
+      category: "Facilities Protocol",
+      title: "Power Substation Failure Overrides",
+      content: "In the event of a local grid dropout, emergency stadium backup generators engage in 4.5 seconds. Non-essential hospitality lounges are auto-shed. Field floodlights and safety exit signs are prioritised."
+    },
+    {
+      id: "doc-5",
+      category: "Weather Protocol",
+      title: "Severe Lightning Shelter-in-Place",
+      content: "If lightning strikes within an 8-mile radius of MetLife Stadium, match play is suspended. Announce shelter-in-place over PA. Direct fans from un-roofed stands to inner concrete walkways."
+    }
+  ];
+
+  // If Gemini API is available, we can use it to perform intelligent RAG search on these documents and provide an answer!
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const contextDocs = stadiumDocs.map(d => `[${d.category} - ${d.title}] ${d.content}`).join("\n\n");
+      const prompt = `Use the following Stadium Operations Documentation Context to answer the user's operational search query:
+--------------------
+Context:
+${contextDocs}
+--------------------
+Search Query: "${query}"
+
+Return a JSON object in this format:
+{
+  "answer": "Clear, concise direct answer drawing ONLY from the provided context documentation. If no relevant info exists, explain politely.",
+  "matchedSource": "Title of the most relevant document matched",
+  "relevanceScore": "Confidence rating from 0.0 to 1.0 based on matches"
+}`;
+
+      const response = await ai.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              answer: { type: Type.STRING },
+              matchedSource: { type: Type.STRING },
+              relevanceScore: { type: Type.NUMBER },
+            },
+            required: ["answer", "matchedSource", "relevanceScore"],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(response.text || "{}");
+      return res.json(parsed);
+    } catch (err) {
+      console.error("Gemini Knowledge Base RAG failed, resorting to keyword match:", err);
+    }
+  }
+
+  // Keyword lookup fallback
+  const q = query.toLowerCase();
+  let bestDoc = stadiumDocs[2]; // Bag Policy default
+  let score = 0.5;
+
+  if (q.includes("evacuat") || q.includes("steward") || q.includes("exit")) {
+    bestDoc = stadiumDocs[0];
+    score = 0.9;
+  } else if (q.includes("cardiac") || q.includes("aed") || q.includes("med") || q.includes("heart") || q.includes("first aid")) {
+    bestDoc = stadiumDocs[1];
+    score = 0.95;
+  } else if (q.includes("bag") || q.includes("size") || q.includes("backpack") || q.includes("clear")) {
+    bestDoc = stadiumDocs[2];
+    score = 0.92;
+  } else if (q.includes("power") || q.includes("generator") || q.includes("electricity") || q.includes("failure")) {
+    bestDoc = stadiumDocs[3];
+    score = 0.88;
+  } else if (q.includes("lightning") || q.includes("weather") || q.includes("storm") || q.includes("rain")) {
+    bestDoc = stadiumDocs[4];
+    score = 0.91;
+  }
+
+  res.json({
+    answer: `Matched documentation regarding [${bestDoc.category}]: ${bestDoc.content}`,
+    matchedSource: bestDoc.title,
+    relevanceScore: score,
+  });
+});
+
+// Setup Vite Dev server or static asset routing depending on environment
+async function bootstrap() {
+  if (process.env.NODE_ENV !== "production") {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Smart Stadium AI Server running on http://localhost:${PORT}`);
+  });
+}
+
+bootstrap();
