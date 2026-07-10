@@ -35,6 +35,7 @@ import SustainabilityDashboard from "./components/SustainabilityDashboard";
 import KnowledgeBase from "./components/KnowledgeBase";
 import AiMatchCenter from "./components/AiMatchCenter";
 import NotificationCenter, { Alert } from "./components/NotificationCenter";
+import { DataIngestionPlayground } from "./components/DataIngestionPlayground";
 
 // Main Full-Stack React Application
 export default function App() {
@@ -986,6 +987,9 @@ export default function App() {
 
               {/* RIGHT COLUMN: AI OPERATIONS COPILOT CHAT & TELEMETRY SLIDERS */}
               <div className="lg:col-span-4 flex flex-col gap-6">
+                {/* Jury Data Upload Playground */}
+                <DataIngestionPlayground onIngestionSuccess={fetchStadiumState} />
+
                 {/* AI Operations Copilot Pane */}
                 <div className="bg-white border border-[#DADCE0] shadow-sm rounded-2xl p-5 flex flex-col gap-4">
                   <div className="border-b border-[#E8EAED] pb-2">
