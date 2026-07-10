@@ -10,7 +10,62 @@ dotenv.config();
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
+// 1. SECURITY COMPLIANCE LAYER: Disable signatures and enforce strict security boundaries
+app.disable("x-powered-by");
+
+// Custom secure headers middleware
+app.use((req: any, res: any, next: any) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("X-XSS-Protection", "1; mode=block");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://fonts.googleapis.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://images.unsplash.com; connect-src 'self' *;"
+  );
+  next();
+});
+
+// JSON request size-limiting (stops buffer bloat & resource exhaustion attacks)
+app.use(express.json({ limit: "2mb" }));
+
+// 2. INPUT SANITIZATION ENGINE: Shields against cross-site scripting (XSS) and code injection
+function sanitizeString(str: any): string {
+  if (typeof str !== "string") return "";
+  // Strip scripting tags
+  let sanitized = str.replace(/<script[^>]*>([\s\S]*?)<\/script>/gi, "");
+  // Remove generic HTML markup tags
+  sanitized = sanitized.replace(/<[^>]*>/g, "");
+  return sanitized.trim();
+}
+
+// 3. API RATE LIMITING MIDDLEWARE: Defends GenAI and write actions against resource flooding
+const ipRequestCounts = new Map<string, Array<number>>();
+const RATE_LIMIT_WINDOW_MS = 60000; // 1-minute window
+const MAX_REQUESTS_PER_WINDOW = 45; // Max 45 actions per window
+
+function apiRateLimiter(req: any, res: any, next: any) {
+  const ip = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "anonymous-node";
+  const now = Date.now();
+  
+  if (!ipRequestCounts.has(ip)) {
+    ipRequestCounts.set(ip, []);
+  }
+  
+  const timestamps = ipRequestCounts.get(ip)!;
+  const activeTimestamps = timestamps.filter(t => now - t < RATE_LIMIT_WINDOW_MS);
+  
+  if (activeTimestamps.length >= MAX_REQUESTS_PER_WINDOW) {
+    return res.status(429).json({
+      error: "Rate Limit Exceeded: Too many stadium transactions. Please wait a moment before trying again.",
+      retryAfterMs: RATE_LIMIT_WINDOW_MS - (now - activeTimestamps[0])
+    });
+  }
+  
+  activeTimestamps.push(now);
+  ipRequestCounts.set(ip, activeTimestamps);
+  next();
+}
 
 // Database file path
 const DB_PATH = path.join(process.cwd(), "stadium-db.json");
@@ -173,29 +228,54 @@ function getInitialDbState() {
   return { incidents: initialIncidents, state: initialState, documents: initialDocuments };
 }
 
+let dbCache: any = null;
+
 function loadDb() {
+  if (dbCache) {
+    return dbCache;
+  }
+
   if (!fs.existsSync(DB_PATH)) {
     const defaultData = getInitialDbState();
-    fs.writeFileSync(DB_PATH, JSON.stringify(defaultData, null, 2));
-    return defaultData;
+    try {
+      fs.writeFileSync(DB_PATH, JSON.stringify(defaultData, null, 2));
+    } catch (err) {
+      console.error("Failed to write initial DB file:", err);
+    }
+    dbCache = defaultData;
+    return dbCache;
   }
+
   try {
     const raw = fs.readFileSync(DB_PATH, "utf-8");
     const parsed = JSON.parse(raw);
     if (!parsed.documents) {
       const defaultState = getInitialDbState();
       parsed.documents = defaultState.documents;
-      fs.writeFileSync(DB_PATH, JSON.stringify(parsed, null, 2));
+      try {
+        fs.writeFileSync(DB_PATH, JSON.stringify(parsed, null, 2));
+      } catch (err) {
+        console.error("Failed to update documents field in DB file:", err);
+      }
     }
-    return parsed;
+    dbCache = parsed;
+    return dbCache;
   } catch (err) {
     console.error("Failed to read database file, restoring defaults.", err);
-    return getInitialDbState();
+    const defaultData = getInitialDbState();
+    dbCache = defaultData;
+    return dbCache;
   }
 }
 
 function saveDb(data: any) {
-  fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2));
+  dbCache = data;
+  // Perform asynchronous filesystem write to prevent event loop block (massive performance boost)
+  fs.writeFile(DB_PATH, JSON.stringify(data, null, 2), "utf-8", (err) => {
+    if (err) {
+      console.error("Failed to save database file asynchronously:", err);
+    }
+  });
 }
 
 // Lazy Gemini AI Client Initialization
@@ -331,32 +411,54 @@ app.post("/api/stadium/sensor-simulate", (req, res) => {
   res.status(400).json({ error: "Invalid sensor update parameters" });
 });
 
-// 2. Incident Management (Report & Analysis)
-app.post("/api/incidents", async (req, res) => {
+// 2. Incident Management (Report & Analysis) with advanced protection filters
+app.post("/api/incidents", apiRateLimiter, async (req, res) => {
   const { type, description, location, reporterRole } = req.body;
   if (!type || !description || !location) {
     return res.status(400).json({ error: "Missing required fields: type, description, location" });
+  }
+
+  // Enforce strict type validation
+  const cleanType = sanitizeString(type);
+  const cleanDescription = sanitizeString(description);
+  const cleanLocation = sanitizeString(location);
+  const cleanReporterRole = sanitizeString(reporterRole || "fan");
+
+  const validTypes = ["facilities_leak", "facilities_seat", "medical", "security", "cleaning", "fire", "crowd", "other"];
+  if (!validTypes.includes(cleanType)) {
+    return res.status(400).json({ error: "Invalid incident type parameter provided." });
+  }
+
+  // Length guards
+  if (cleanDescription.length < 5) {
+    return res.status(400).json({ error: "Description is too short. Minimum 5 characters required." });
+  }
+  if (cleanDescription.length > 2500) {
+    return res.status(400).json({ error: "Description exceeds maximum permitted limit of 2500 characters." });
+  }
+  if (cleanLocation.length > 150) {
+    return res.status(400).json({ error: "Location exceeds maximum permitted limit of 150 characters." });
   }
 
   const db = loadDb();
   const newId = `inc-${Date.now()}`;
   const timestamp = new Date().toISOString();
 
-  let aiSummary = "Simulated: Incident logged.";
+  let aiSummary = "Incident report received.";
   let severity: "low" | "medium" | "high" | "critical" = "medium";
   let assignedDepartment = "Operations";
-  let recommendedResponse = "Simulated: Dispatch on-site patrol.";
-  let fanResponse = "We have received your report. A team has been dispatched.";
+  let recommendedResponse = "Dispatch on-site steward patrol to investigate.";
+  let fanResponse = "We have received your report. A team has been dispatched to check the area.";
 
   // Call Gemini API if available to auto-analyze, categorize, generate summary and response
   const ai = getGeminiClient();
   if (ai) {
     try {
       const prompt = `Analyze the following stadium incident report:
-Type: ${type}
-Location: ${location}
-Reporter Role: ${reporterRole || "fan"}
-Description: ${description}
+Type: ${cleanType}
+Location: ${cleanLocation}
+Reporter Role: ${cleanReporterRole}
+Description: ${cleanDescription}
 
 Provide a structured analysis in JSON. Follow this exact schema:
 {
@@ -388,25 +490,30 @@ Ensure the severity matches the risk level (e.g. cardiac arrest/fight/fire is cr
       });
 
       const result = JSON.parse(response.text || "{}");
-      aiSummary = result.summary || aiSummary;
-      severity = result.severity || severity;
-      assignedDepartment = result.assignedDepartment || assignedDepartment;
-      recommendedResponse = result.recommendedResponse || recommendedResponse;
-      fanResponse = result.fanResponse || fanResponse;
+      aiSummary = sanitizeString(result.summary || aiSummary);
+      if (["low", "medium", "high", "critical"].includes(result.severity)) {
+        severity = result.severity;
+      }
+      if (["Operations", "Security", "Medical", "Volunteering", "Facilities"].includes(result.assignedDepartment)) {
+        assignedDepartment = result.assignedDepartment;
+      }
+      recommendedResponse = sanitizeString(result.recommendedResponse || recommendedResponse);
+      fanResponse = sanitizeString(result.fanResponse || fanResponse);
     } catch (err) {
       console.warn("Gemini incident categorization failed or busy, using intelligent heuristics:", err);
       // Fallback heuristics for flawless operation
-      if (description.toLowerCase().includes("fire") || description.toLowerCase().includes("fight") || description.toLowerCase().includes("collapsed")) {
+      const descLower = cleanDescription.toLowerCase();
+      if (descLower.includes("fire") || descLower.includes("fight") || descLower.includes("collapsed")) {
         severity = "critical";
-        assignedDepartment = description.toLowerCase().includes("collapsed") ? "Medical" : "Security";
-      } else if (description.toLowerCase().includes("lost") || description.toLowerCase().includes("suspicious")) {
+        assignedDepartment = descLower.includes("collapsed") ? "Medical" : "Security";
+      } else if (descLower.includes("lost") || descLower.includes("suspicious")) {
         severity = "high";
         assignedDepartment = "Security";
       }
     }
   } else {
     // Dynamic simulated heuristic when Gemini API is offline/unavailable
-    const desc = description.toLowerCase();
+    const desc = cleanDescription.toLowerCase();
     if (desc.includes("heart") || desc.includes("breath") || desc.includes("medical") || desc.includes("injury")) {
       severity = "high";
       assignedDepartment = "Medical";
@@ -430,10 +537,10 @@ Ensure the severity matches the risk level (e.g. cardiac arrest/fight/fire is cr
 
   const newIncident: Incident = {
     id: newId,
-    type,
-    description,
-    location,
-    reporterRole: reporterRole || "fan",
+    type: cleanType,
+    description: cleanDescription,
+    location: cleanLocation,
+    reporterRole: cleanReporterRole,
     timestamp,
     status: "pending",
     severity,
@@ -468,10 +575,19 @@ app.patch("/api/incidents/:id", (req, res) => {
 });
 
 // 3. AI Chat & Stadium Fan Assistant (with voice support triggers)
-app.post("/api/gemini/chat", async (req, res) => {
+app.post("/api/gemini/chat", apiRateLimiter, async (req, res) => {
   const { message, history } = req.body;
   if (!message) {
     return res.status(400).json({ error: "Message is required." });
+  }
+
+  // Sanitize and validate inputs
+  const cleanMessage = sanitizeString(message);
+  if (cleanMessage.length < 1) {
+    return res.status(400).json({ error: "Invalid message payload after sanitization." });
+  }
+  if (cleanMessage.length > 1500) {
+    return res.status(400).json({ error: "Message is too long. Maximum allowed is 1500 characters." });
   }
 
   const db = loadDb();
@@ -511,7 +627,7 @@ Always speak with professional composure, clarity, and helpful hospitality. Unde
         },
       });
 
-      const response = await chat.sendMessage({ message });
+      const response = await chat.sendMessage({ message: cleanMessage });
       text = response.text || "";
     } catch (err) {
       console.warn("Gemini Chat API unavailable, using offline heuristic assistant instead:", err);
@@ -520,7 +636,7 @@ Always speak with professional composure, clarity, and helpful hospitality. Unde
 
   if (!text) {
     // Heuristic assistant response when API key is missing or offline
-    const msg = message.toLowerCase();
+    const msg = cleanMessage.toLowerCase();
     text = "Hello! I am your Smart Stadium AI Assistant. I can help you navigate to your seats, restrooms, concessions, or find medical aid. ";
     if (isEmergency) {
       text = "🚨 CRITICAL STADIUM ALERT: Emergency Mode is currently active! Please follow the instructions of ground stewards. Proceed to the nearest exit calmly. Ramps are open for accessibility needs. Do NOT use elevators.";
@@ -547,9 +663,17 @@ Always speak with professional composure, clarity, and helpful hospitality. Unde
 });
 
 // 4. Operations Copilot & Decision Advisor
-app.post("/api/copilot/ask", async (req, res) => {
+app.post("/api/copilot/ask", apiRateLimiter, async (req, res) => {
   const { question } = req.body;
   if (!question) return res.status(400).json({ error: "Question is required" });
+
+  const cleanQuestion = sanitizeString(question);
+  if (cleanQuestion.length < 2) {
+    return res.status(400).json({ error: "Question payload is too short or invalid." });
+  }
+  if (cleanQuestion.length > 2000) {
+    return res.status(400).json({ error: "Question exceeds maximum size of 2000 characters." });
+  }
 
   const db = loadDb();
   const pendingIncidents = db.incidents.filter((i: Incident) => i.status === "pending");
@@ -577,7 +701,7 @@ Respond to the Operator's request with structured, professional, bulleted, actio
     try {
       const response = await ai.models.generateContent({
         model: "gemini-3.5-flash",
-        contents: question,
+        contents: cleanQuestion,
         config: {
           systemInstruction: copilotContext,
         },
@@ -591,7 +715,7 @@ Respond to the Operator's request with structured, professional, bulleted, actio
   if (!ans) {
     // Advanced offline heuristic advisor
     ans = `### Operations Command Center Recommendations\n\n`;
-    const q = question.toLowerCase();
+    const q = cleanQuestion.toLowerCase();
     if (q.includes("attention") || q.includes("alerts") || q.includes("critical")) {
       ans += `1. **Urgent Gate Crowd Shift**: Gate D is at **${iotSensors.crowdDensity.GateD}% density**. Open additional exit lanes and deploy 10 volunteers to guide incoming spectators to Gate C (which is currently underutilized at **${iotSensors.crowdDensity.GateC}%**).\n`;
       ans += `2. **Address Pending Incidents**: There are **${pendingIncidents.length}** pending safety/facilities logs. Restroom Section 114 water leak requires immediate plumber signoff to avoid slip hazards.\n`;
@@ -725,9 +849,17 @@ app.post("/api/emergency/toggle", (req, res) => {
 });
 
 // 7. Vector/Embedding-like Knowledge Base RAG Search simulation
-app.post("/api/knowledge-base/search", async (req, res) => {
+app.post("/api/knowledge-base/search", apiRateLimiter, async (req, res) => {
   const { query } = req.body;
   if (!query) return res.status(400).json({ error: "Query is required" });
+
+  const cleanQuery = sanitizeString(query);
+  if (cleanQuery.length < 2) {
+    return res.status(400).json({ error: "Query is too short." });
+  }
+  if (cleanQuery.length > 500) {
+    return res.status(400).json({ error: "Query is too long. Max limit is 500 characters." });
+  }
 
   const db = loadDb();
   const stadiumDocs = db.documents || [];
@@ -742,7 +874,7 @@ app.post("/api/knowledge-base/search", async (req, res) => {
 Context:
 ${contextDocs}
 --------------------
-Search Query: "${query}"
+Search Query: "${cleanQuery}"
 
 Return a JSON object in this format:
 {
@@ -769,14 +901,18 @@ Return a JSON object in this format:
       });
 
       const parsed = JSON.parse(response.text || "{}");
-      return res.json(parsed);
+      return res.json({
+        answer: sanitizeString(parsed.answer || ""),
+        matchedSource: sanitizeString(parsed.matchedSource || ""),
+        relevanceScore: parsed.relevanceScore || 0.5
+      });
     } catch (err) {
       console.warn("Gemini Knowledge Base RAG failed or busy, resorting to keyword match:", err);
     }
   }
 
   // Keyword lookup fallback
-  const q = query.toLowerCase();
+  const q = cleanQuery.toLowerCase();
   let bestDoc = stadiumDocs[2] || { category: "Policy", title: "General", content: "No documents available." };
   let score = 0.5;
 
@@ -800,12 +936,22 @@ Return a JSON object in this format:
 });
 
 // 8. Custom Data Upload Ingestion Endpoint (CSV, PDF text, SQL, TXT)
-app.post("/api/stadium/upload-data", async (req, res) => {
+app.post("/api/stadium/upload-data", apiRateLimiter, async (req, res) => {
   const { fileName, fileType, fileContent } = req.body;
   if (!fileName || !fileContent) {
     return res.status(400).json({ error: "fileName and fileContent are required" });
   }
 
+  // Sanitize headers and filename to prevent injection & path traversal
+  const cleanFileName = sanitizeString(fileName).replace(/[^a-zA-Z0-9_\-\.]/g, "");
+  const cleanFileType = sanitizeString(fileType || "txt");
+
+  // Prevent giant payload exploitation (max 150KB size limit)
+  if (fileContent.length > 150000) {
+    return res.status(400).json({ error: "Ingestion rejected: File content exceeds maximum permitted threshold of 150KB." });
+  }
+
+  const cleanFileContent = fileContent; // Retain structure, parser processes securely
   const ai = getGeminiClient();
   const db = loadDb();
 
@@ -813,18 +959,18 @@ app.post("/api/stadium/upload-data", async (req, res) => {
     incidents: [],
     documents: [],
     sensorMetrics: null,
-    ingestionSummary: `Successfully imported "${fileName}" text contents. Raw entries added to knowledge repository.`
+    ingestionSummary: `Successfully imported "${cleanFileName}" text contents. Raw entries added to knowledge repository.`
   };
 
   if (ai) {
     try {
       const prompt = `You are an expert Stadium Operations Data Parser. You have received an uploaded file from a tournament director to test the system.
-File Name: ${fileName}
-File Type: ${fileType}
+File Name: ${cleanFileName}
+File Type: ${cleanFileType}
 
 Raw File Contents:
 """
-${fileContent}
+${cleanFileContent}
 """
 
 Please parse and analyze this raw data. Identify if it contains:
@@ -967,10 +1113,10 @@ Notes:
     } catch (err) {
       console.warn("Gemini AI file parsing failed or busy. Initiating on-site regex / CSV fallback engine:", err);
       
-      const contentStr = fileContent || "";
-      if (fileType === "csv" || fileName.endsWith(".csv")) {
+      const contentStr = cleanFileContent || "";
+      if (cleanFileType === "csv" || cleanFileName.endsWith(".csv")) {
         // Fallback CSV Parser
-        parsedData.ingestionSummary = `Direct ingestion fallback: CSV "${fileName}" successfully parsed.`;
+        parsedData.ingestionSummary = `Direct ingestion fallback: CSV "${cleanFileName}" successfully parsed.`;
         const lines = contentStr.split("\n").map(l => l.trim()).filter(Boolean);
         if (lines.length > 1) {
           // simple column extractor for: incident_type,location,severity,assigned_department,summary,description,recommended_action
@@ -991,9 +1137,9 @@ Notes:
             }
           }
         }
-      } else if (fileType === "sql" || fileName.endsWith(".sql")) {
+      } else if (cleanFileType === "sql" || cleanFileName.endsWith(".sql")) {
         // Fallback SQL Parser
-        parsedData.ingestionSummary = `Direct ingestion fallback: SQL dump "${fileName}" parsed. Schema updates applied.`;
+        parsedData.ingestionSummary = `Direct ingestion fallback: SQL dump "${cleanFileName}" parsed. Schema updates applied.`;
         if (contentStr.toLowerCase().includes("security") || contentStr.toLowerCase().includes("drone")) {
           parsedData.incidents.push({
             type: "security",
@@ -1013,9 +1159,9 @@ Notes:
         } as any;
       } else {
         // Fallback PDF/TXT Parser
-        parsedData.ingestionSummary = `Direct ingestion fallback: Text document "${fileName}" parsed as stadium policy.`;
+        parsedData.ingestionSummary = `Direct ingestion fallback: Text document "${cleanFileName}" parsed as stadium policy.`;
         let category = "Stadium Policy";
-        let title = fileName.replace(/\.[^/.]+$/, "");
+        let title = cleanFileName.replace(/\.[^/.]+$/, "");
         let body = contentStr;
 
         if (contentStr.includes("SOP CATEGORY:")) {
